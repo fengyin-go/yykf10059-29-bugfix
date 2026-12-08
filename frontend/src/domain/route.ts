@@ -1,5 +1,6 @@
 import type { EntryRow } from '@/data/types'
 import { listRows } from '@/data/local-store'
+import { buildRouteLedger, isCheckinForRoute, normalizePointName } from './patrol-attribution'
 
 export const MODULE = 'route'
 export const ENTITY = '巡检路线'
@@ -31,30 +32,46 @@ export function domainSnapshot(rows: EntryRow[]) {
   }
 }
 
-// ── 跨模块：路线签到点 ──
+// ── 跨模块：路线签到点（按显式路线归属 + 站次匹配，东门共享点位不会再串到另一线） ──
 export async function getRouteCheckpoints(routeId: number): Promise<{ route: EntryRow | null; checkpoints: EntryRow[] }> {
-  const routes = await listRows('route')
-  const checkins = await listRows('checkin')
+  const [routes, checkins] = await Promise.all([listRows(MODULE), listRows('checkin')])
   const route = routes.find(r => Number(r.id) === routeId)
   if (!route) return { route: null, checkpoints: [] }
-  const routeName = String(route['路线名称'] ?? '')
-  return { route, checkpoints: checkins.filter(c => String(c['签到位点'] ?? '').includes(routeName.slice(0, 2))) }
+  return {
+    route,
+    checkpoints: checkins.filter((checkin) => isCheckinForRoute(checkin, route, routes)),
+  }
 }
 
 // ── 跨模块：路线关联设备 ──
 export async function getRouteEquipment(routeId: number): Promise<EntryRow[]> {
-  const routes = await listRows('route')
+  const routes = await listRows(MODULE)
   const route = routes.find(r => Number(r.id) === routeId)
   if (!route) return []
-  const startPoint = String(route['起始点位'] ?? '')
+  const startPoint = normalizePointName(route['起始点位'])
   const equipments = await listRows('equipment')
-  return equipments.filter(e => String(e['所属区域'] ?? '').includes(startPoint.slice(0, 2)))
+  return equipments.filter(e => normalizePointName(e['所属区域']) === startPoint)
 }
 
-// ── 路线进度详情 ──
-export async function getRouteProgressDetail(routeId: number): Promise<{ total: number; completed: number; percent: number }> {
-  const { checkpoints } = await getRouteCheckpoints(routeId)
-  const total = Math.max(checkpoints.length, 1)
-  const completed = checkpoints.filter(c => c.status === '已确认').length
-  return { total, completed, percent: Math.round((completed / total) * 100) }
+// ── 路线进度详情：签到与补巡按站次对齐后的真实缺口 ──
+export async function getRouteProgressDetail(routeId: number): Promise<{
+  total: number
+  completed: number
+  percent: number
+  ledger: ReturnType<typeof buildRouteLedger> | null
+}> {
+  const [routes, checkins, makeups] = await Promise.all([
+    listRows(MODULE),
+    listRows('checkin'),
+    listRows('makeup'),
+  ])
+  const route = routes.find((item) => Number(item.id) === routeId)
+  if (!route) return { total: 0, completed: 0, percent: 0, ledger: null }
+  const ledger = buildRouteLedger(route, checkins, makeups, routes)
+  return {
+    total: ledger.totalCheckpoints,
+    completed: ledger.completedCheckpoints,
+    percent: ledger.completionPercent,
+    ledger,
+  }
 }

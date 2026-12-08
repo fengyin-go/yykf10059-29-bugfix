@@ -31,7 +31,11 @@
       </thead>
       <tbody>
         <tr v-for="item in progressList" :key="item.routeKey">
-          <td>{{ item.routeName }}</td>
+          <td>
+            <RouterLink class="route-link" :to="`/dashboard/routes/${item.routeKey}`">
+              {{ item.routeName }}
+            </RouterLink>
+          </td>
           <td>{{ item.completedCheckpoints }} / {{ item.totalCheckpoints }}</td>
           <td>{{ item.totalReadings }}</td>
           <td :class="{ 'abnormal-cell': item.abnormalReadings > 0 }">{{ item.abnormalReadings }}</td>
@@ -190,6 +194,8 @@ onMounted(loadData)
 .stat-label { font-size: 13px; color: #6b7280; display: block; }
 .stat-value { font-size: 28px; font-weight: 700; color: #1f2937; margin-top: 4px; display: block; }
 .table-scroll { overflow-x: auto; margin-top: 12px; }
+.route-link { color: #2563eb; text-decoration: none; font-weight: 600; }
+.route-link:hover { text-decoration: underline; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .data-table th { background: #f3f4f6; padding: 10px 12px; text-align: left; font-weight: 600; border-bottom: 2px solid #e5e7eb; white-space: nowrap; }
 .data-table td { padding: 8px 12px; border-bottom: 1px solid #f3f4f6; }

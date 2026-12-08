@@ -19,6 +19,7 @@ let dbPromise: Promise<IDBDatabase> | null = null
 function openDB(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise
   if (typeof window === 'undefined' || !window.indexedDB) {
+    // 非浏览器环境（node 验证脚本等）没有 IndexedDB：走内存缓存 + localStorage 回退。
     return Promise.reject(new Error('IndexedDB 不可用'))
   }
   dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
@@ -182,7 +183,9 @@ export function storageKey(): string {
 }
 
 // ── 离线队列管理 ──
-export async function enqueueOffline(item: Omit<OfflineQueueItem, 'id' | 'createdAt' | 'retryCount'>): Promise<string> {
+export async function enqueueOffline(
+  item: Omit<OfflineQueueItem, 'id' | 'createdAt' | 'retryCount'>,
+): Promise<string> {
   const id = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
   const queueItem: OfflineQueueItem = { ...item, id, createdAt: Date.now(), retryCount: 0 }
   try {

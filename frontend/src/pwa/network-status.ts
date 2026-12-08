@@ -55,7 +55,7 @@ import {
   removeQueueItem,
   updateQueueItem,
 } from '@/data/local-store'
-import { moduleMeta, createEntrySync, runActionSync } from '@/api/local-service'
+import { moduleMeta, createEntrySync, runActionSync, hasProcessedOperation } from '@/api/local-service'
 
 let syncInProgress = false
 let syncTimer: ReturnType<typeof setTimeout> | null = null
@@ -77,6 +77,13 @@ export async function triggerSync(): Promise<{ synced: number; failed: number }>
 
     for (const item of queue) {
       try {
+        // 幂等重放：恢复联网时普通签到与补巡完工可能同时提交，
+        // 已处理过的操作（同凭据编号/同操作号）直接出队，不授予第二次巡次完成量。
+        if (item.idempotencyKey && (await hasProcessedOperation(item.idempotencyKey))) {
+          await removeQueueItem(item.id)
+          synced++
+          continue
+        }
         switch (item.action) {
           case 'create': {
             const result = createEntrySync(

@@ -6,12 +6,18 @@
   <h2>现场观察</h2>
   <form id="form">
     <label
+      >到场凭据号<input
+        id="evidence"
+        maxlength="80"
+        autocomplete="off"
+        placeholder="扫码得到的凭据号，重试时保持不变" /></label
+    ><label
       >点位名称<input
         id="site"
         required
         maxlength="80"
         autocomplete="off"
-        placeholder="例如：南坡二号样点" /></label
+        placeholder="例如：东门" /></label
     ><label
       >观察笔记<textarea id="note" required maxlength="3000"></textarea>
     </label>

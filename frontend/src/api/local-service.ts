@@ -1,7 +1,18 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows, enqueueOffline, allRowsSync } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
+import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress, CheckinEvidence, RouteLedger } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  buildRouteLedger,
+  evidencesOfCheckin,
+  findEvidence,
+  findStopOrder,
+  isCheckinForRoute,
+  isUnverifiedCheckin,
+  lineNameOf,
+  normalizePointName,
+} from '@/domain/patrol-attribution'
+import { backfillCheckinAttribution, VERIFY_DONE, VERIFY_PENDING } from '@/domain/checkin'
 
 // 会写进数据的「往回走」动作
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -243,27 +254,35 @@ export async function detectReadingAnomalies(readingId: number): Promise<ActionR
   return { ok: true, message: '读数正常，无需告警' }
 }
 
-/** 3. checkin → route: 签到完成更新路线进度 */
+/** 3. checkin → route: 签到完成更新路线进度（按站次去重，一次到场不抵两线） */
 export async function getRouteProgress(routeId: number): Promise<PatrolProgress> {
   const routes = await listRows('route')
-  const checkins = await listRows('checkin')
   const route = routes.find(r => Number(r.id) === routeId)
-  if (!route) return { routeKey: '', routeName: '', totalCheckpoints: 0, completedCheckpoints: 0, totalReadings: 0, abnormalReadings: 0, defectsFound: 0, photosTaken: 0, completionPercent: 0 }
+  const empty: PatrolProgress = { routeKey: '', routeName: '', totalCheckpoints: 0, completedCheckpoints: 0, totalReadings: 0, abnormalReadings: 0, defectsFound: 0, photosTaken: 0, completionPercent: 0 }
+  if (!route) return empty
 
-  const routeName = String(route['路线名称'] ?? '')
-  const matchedCheckins = checkins.filter(c => String(c['签到位点'] ?? '').includes(routeName.slice(0, 2)))
-  const totalCheckpoints = Math.max(matchedCheckins.length, 1)
-  const completedCheckpoints = matchedCheckins.filter(c => c.status === '已确认').length
-  const readings = await listRows('reading')
-  const totalReadings = readings.length
+  const [checkins, makeups, readings, defects, photos] = await Promise.all([
+    listRows('checkin'),
+    listRows('makeup'),
+    listRows('reading'),
+    listRows('defect'),
+    listRows('photo'),
+  ])
+  const ledger = buildRouteLedger(route, checkins, makeups, routes)
   const abnormalReadings = readings.filter(r => r.abnormal).length
-  const defects = await listRows('defect')
-  const defectsFound = defects.length
-  const photos = await listRows('photo')
   const photosTaken = photos.filter(p => p.status === '已确认').length
-  const completionPercent = Math.round((completedCheckpoints / totalCheckpoints) * 100)
 
-  return { routeKey: String(routeId), routeName, totalCheckpoints, completedCheckpoints, totalReadings, abnormalReadings, defectsFound, photosTaken, completionPercent }
+  return {
+    routeKey: String(routeId),
+    routeName: ledger.routeName,
+    totalCheckpoints: ledger.totalCheckpoints,
+    completedCheckpoints: ledger.completedCheckpoints,
+    totalReadings: readings.length,
+    abnormalReadings,
+    defectsFound: defects.length,
+    photosTaken,
+    completionPercent: ledger.completionPercent,
+  }
 }
 
 /** 4. photo → defect: 照片关联缺陷编号 */
@@ -396,14 +415,15 @@ export async function linkSpareToEquipment(spareId: number, equipmentId: number)
   return { ok: true, message: `备件已关联设备 ${equipCode}` }
 }
 
-/** 9. route → checkin: 路线签到点列表 */
+/** 9. route → checkin: 路线签到点列表（按显式归属/站次匹配，不再共享点位串线） */
 export async function getRouteCheckpoints(routeId: number): Promise<{ route: EntryRow | null; checkpoints: EntryRow[] }> {
-  const routes = await listRows('route')
-  const checkins = await listRows('checkin')
+  const [routes, checkins] = await Promise.all([listRows('route'), listRows('checkin')])
   const route = routes.find(r => Number(r.id) === routeId)
   if (!route) return { route: null, checkpoints: [] }
-  const routeName = String(route['路线名称'] ?? '')
-  return { route, checkpoints: checkins.filter(c => String(c['签到位点'] ?? '').includes(routeName.slice(0, 2))) }
+  return {
+    route,
+    checkpoints: checkins.filter((checkin) => isCheckinForRoute(checkin, route, routes)),
+  }
 }
 
 /** 10. bundle ← all: 巡检汇总聚合 */
@@ -447,6 +467,9 @@ export async function getDashboardData(): Promise<{
   const alerts = await listRows('alert')
   const defects = await listRows('defect')
 
+  // 打开看板前先回填存量签到，保证只写点位名的历史记录也能按站次对齐。
+  await backfillCheckinAttribution()
+
   const progressList: PatrolProgress[] = []
   for (const route of routes) {
     const progress = await getRouteProgress(Number(route.id))
@@ -458,4 +481,236 @@ export async function getDashboardData(): Promise<{
     alerts: alerts.filter(a => a.pending),
     recentDefects: defects.slice(-5),
   }
+}
+
+// ── 签到归属修复、到场凭据与核定（东门甲乙两线场景） ──
+
+/** 签到归属台账：看板与签到详情页共用同一份按站次对齐的数据。 */
+export async function getRouteLedger(routeId: number): Promise<RouteLedger | null> {
+  const [routes, checkins, makeups] = await Promise.all([
+    listRows('route'),
+    listRows('checkin'),
+    listRows('makeup'),
+  ])
+  const route = routes.find((item) => Number(item.id) === routeId)
+  if (!route) return null
+  return buildRouteLedger(route, checkins, makeups, routes)
+}
+
+/** 列出当前归属不明、暂待核定的签到（历史记录只写了东门这类共享点位名）。 */
+export async function getUnverifiedCheckins(): Promise<EntryRow[]> {
+  const [checkins, routes] = await Promise.all([listRows('checkin'), listRows('route')])
+  return checkins.filter((checkin) => isUnverifiedCheckin(checkin, routes))
+}
+
+/**
+ * 修复一笔签到的路线归属（7 号签到错位的修复入口）。
+ * 只改归属与核定站次，不删除任何到场凭据；改完后甲线台账计入、乙线名单不再残留。
+ */
+export async function reassignCheckin(
+  checkinId: number,
+  routeName: string,
+): Promise<ActionResult & { checkin?: EntryRow }> {
+  const [checkins, routes] = await Promise.all([listRows('checkin'), listRows('route')])
+  const index = checkins.findIndex((row) => Number(row.id) === checkinId)
+  if (index < 0) return { ok: false, message: `没有找到编号为 ${checkinId} 的签到记录` }
+
+  const route = routes.find((item) => lineNameOf(item['路线名称']) === lineNameOf(routeName))
+  if (!route) return { ok: false, message: `没有找到路线「${routeName}」` }
+
+  const checkin = checkins[index]
+  const order = findStopOrder(route, checkin['签到位点'])
+  if (order === null) {
+    return { ok: false, message: `点位「${String(checkin['签到位点'] ?? '')}」不在${routeName}的站次内，不能归属该线` }
+  }
+
+  const updated: EntryRow = {
+    ...checkin,
+    所属路线: lineNameOf(route['路线名称']),
+    核定站次: String(order),
+    核定结果: VERIFY_DONE,
+    // 核定归属即确认到场：暂待核定的记录核定后进入已确认，才能计入对应站次覆盖。
+    status: '已确认',
+    pending: false,
+  }
+  const next = [...checkins]
+  next[index] = updated
+  await saveRows('checkin', next)
+  return { ok: true, message: `签到#${checkinId}已归属${routeName}第${order}站`, checkin: updated }
+}
+
+/**
+ * 提交到场凭据（扫码上报）。
+ * - 同一凭据编号重试时直接取回原班证据，不重复落第二份；
+ * - 不同凭据编号的两次实际观察都保留（普通签到与补巡完工可能同时提交）；
+ * - 是否授予巡次完成量由路线台账按站次去重决定，凭据本身不计数。
+ */
+export async function submitCheckinEvidence(
+  checkinId: number,
+  evidence: Omit<CheckinEvidence, 'checkinId'>,
+): Promise<ActionResult & { evidence?: CheckinEvidence; reused?: boolean }> {
+  const checkins = await listRows('checkin')
+  const checkin = checkins.find((row) => Number(row.id) === checkinId)
+  if (!checkin) return { ok: false, message: `没有找到编号为 ${checkinId} 的签到记录` }
+
+  // 扫码响应中断后的重试：凭据编号已存在于任何签到上，原样取回。
+  const existing = findEvidence(checkins, evidence.evidenceCode)
+  if (existing) {
+    return { ok: true, message: '凭据已存在，取回原班到场证据', evidence: existing, reused: true }
+  }
+
+  const full: CheckinEvidence = { ...evidence, checkinId }
+  const current = evidencesOfCheckin(checkin)
+  const index = checkins.indexOf(checkin)
+  const next = [...checkins]
+  next[index] = {
+    ...checkin,
+    凭据编号: full.evidenceCode,
+    到场凭据: JSON.stringify([...current, full]),
+  }
+  await saveRows('checkin', next)
+  return { ok: true, message: '到场凭据已登记', evidence: full, reused: false }
+}
+
+/**
+ * 核定一笔暂待核定的历史签到，并把核定结果回写到补巡清单。
+ * 「7 号上报的第二份副本沿用已有的核定站次」：同凭据编号的副本一并继承站次。
+ */
+export async function verifyCheckin(
+  checkinId: number,
+  routeName: string,
+): Promise<ActionResult & { checkin?: EntryRow }> {
+  const reassigned = await reassignCheckin(checkinId, routeName)
+  if (!reassigned.ok || !reassigned.checkin) return reassigned
+  const checkin = reassigned.checkin
+  const stopOrder = Number(checkin['核定站次'])
+  const evidenceCodes = new Set(
+    evidencesOfCheckin(checkin).map((evidence) => evidence.evidenceCode),
+  )
+
+  // 回写补巡清单：同路线同站次、或引用了同一凭据编号的补巡单沿用核定站次与结果。
+  const makeups = await listRows('makeup')
+  const targetLine = lineNameOf(routeName)
+  const nextMakeups = makeups.map((item) => {
+    const sameLine = lineNameOf(item['所属路线']) === targetLine
+    const sameStop = sameLine && Number(item['核定站次']) === stopOrder
+    const sameEvidence =
+      item['凭据编号'] && evidenceCodes.has(String(item['凭据编号']))
+    if (!sameStop && !sameEvidence) return item
+    return {
+      ...item,
+      核定站次: String(stopOrder),
+      核定结果: VERIFY_DONE,
+      关联签到: String(checkin.id),
+    }
+  })
+  await saveRows('makeup', nextMakeups)
+  return { ok: true, message: `签到#${checkinId}核定完成，结果已回写补巡清单`, checkin }
+}
+
+/**
+ * 补巡完工登记的护栏：
+ * - 同一站次已有已确认签到或已完工补巡 → 拒绝重复授予完成量（但两份实际观察保留在凭据里）；
+ * - 乙线东门站次未被乙线自己的到场覆盖时，补巡仍可领、可完工；
+ * - 关联凭据编号已存在时只取回原证据，不另算一次。
+ */
+export async function completeMakeup(makeupId: number, evidenceCode?: string): Promise<ActionResult> {
+  const [makeups, checkins, routes] = await Promise.all([
+    listRows('makeup'),
+    listRows('checkin'),
+    listRows('route'),
+  ])
+  const index = makeups.findIndex((row) => Number(row.id) === makeupId)
+  if (index < 0) return { ok: false, message: `没有找到编号为 ${makeupId} 的补巡单` }
+  const makeup = makeups[index]
+
+  if (evidenceCode) {
+    const existing = findEvidence(checkins, evidenceCode)
+    if (existing) {
+      // 凭据是同一次到场：挂到补巡单上备查，但不产生第二次巡次完成量。
+      const next = [...makeups]
+      next[index] = { ...makeup, 凭据编号: evidenceCode, 附注: `沿用到场凭据 ${evidenceCode}，不重复计完成量` }
+      await saveRows('makeup', next)
+      return { ok: true, message: '该到场凭据已存在，仅关联备查，未重复计完成量' }
+    }
+  }
+
+  const route = routes.find((item) => lineNameOf(item['路线名称']) === lineNameOf(makeup['所属路线']))
+  if (route) {
+    const ledger = buildRouteLedger(route, checkins, makeups, routes)
+    const order = Number(makeup['核定站次']) || findStopOrder(route, makeup['补巡点位'])
+    if (order !== null && ledger.coveredStopOrders.includes(order)) {
+      return { ok: false, message: `第${order}站已有到场记录，不能重复授予巡次完成量；现场观察可作为凭据保留` }
+    }
+  }
+
+  return runAction('makeup', makeupId, '完工登记')
+}
+
+/** 派出补巡前校验站次是否仍可领（甲线签到不影响乙线东门缺口的可领状态）。 */
+export async function claimMakeup(routeName: string, point: string, inspector: string): Promise<ActionResult> {
+  const routes = await listRows('route')
+  const route = routes.find((item) => lineNameOf(item['路线名称']) === lineNameOf(routeName))
+  if (!route) return { ok: false, message: `没有找到路线「${routeName}」` }
+  const order = findStopOrder(route, point)
+  if (order === null) return { ok: false, message: `点位「${point}」不在${routeName}的站次内` }
+
+  const [checkins, makeups] = await Promise.all([listRows('checkin'), listRows('makeup')])
+  const ledger = buildRouteLedger(route, checkins, makeups, routes)
+  if (ledger.coveredStopOrders.includes(order)) {
+    return { ok: false, message: `第${order}站缺口已补齐，无需再派补巡` }
+  }
+  const duplicated = makeups.some((item) =>
+    String(item.status) !== '已撤回' &&
+    lineNameOf(item['所属路线']) === ledger.routeName &&
+    Number(item['核定站次']) === order,
+  )
+  if (duplicated) return { ok: false, message: `第${order}站已有补巡单在执行，不能重复派单` }
+
+  const result = await createEntry('makeup', {
+    补巡单号: `MKUP-${Date.now()}`,
+    所属路线: ledger.routeName,
+    补巡点位: normalizePointName(point),
+    核定站次: String(order),
+    派出人员: inspector,
+    派出时间: new Date().toISOString(),
+    关联签到: '',
+    凭据编号: '',
+    核定结果: VERIFY_PENDING,
+    登记编号: `MKUP-${Date.now()}`,
+    负责人: inspector,
+    生效版本: 'v1.0',
+    附注: '',
+  })
+  if (result.ok) {
+    const rows = await listRows('makeup')
+    const latest = rows[rows.length - 1]
+    if (latest) await runAction('makeup', Number(latest.id), '派出补巡')
+  }
+  return result
+}
+
+// ── 离线同步幂等：恢复联网时普通签到与补巡完工可能同时提交 ──
+
+/** 已处理过的幂等键（凭据编号 / 客户端操作号），同步重放时跳过重复项。 */
+export async function hasProcessedOperation(idempotencyKey: string): Promise<boolean> {
+  if (!idempotencyKey) return false
+  const [checkins, makeups] = await Promise.all([listRows('checkin'), listRows('makeup')])
+  if (checkins.some((row) => evidencesOfCheckin(row).some((e) => e.evidenceCode === idempotencyKey))) return true
+  return makeups.some((row) => String(row['凭据编号'] ?? '') === idempotencyKey)
+}
+
+/**
+ * 带幂等键的离线登记：同一键重放只返回首次结果。
+ * 两份不同的实际观察（不同键）都会保留，但路线完成量仍由台账按站次去重。
+ */
+export async function createEntryOfflineIdempotent(
+  key: string,
+  values: Record<string, string>,
+  idempotencyKey?: string,
+): Promise<ActionResult & { reused?: boolean }> {
+  if (idempotencyKey && (await hasProcessedOperation(idempotencyKey))) {
+    return { ok: true, message: '该操作已同步过，跳过重复提交', reused: true }
+  }
+  return createEntryOffline(key, values)
 }

@@ -2,6 +2,7 @@ import * as area from './area'
 import * as route from './route'
 import * as equipment from './equipment'
 import * as checkin from './checkin'
+import * as makeup from './makeup'
 import * as reading from './reading'
 import * as defect from './defect'
 import * as photo from './photo'
@@ -24,6 +25,7 @@ const DOMAINS = {
   route,
   equipment,
   checkin,
+  makeup,
   reading,
   defect,
   photo,

@@ -29,6 +29,12 @@ async function store(row) {
     tx.onabort = () => reject(tx.error || new Error("本机存储不可用"));
   });
 }
+// 按业务凭据号取回原班到场证据：扫码响应中断后重试，拿到的是同一份而不是新建一条。
+async function findByEvidence(code) {
+  if (!code) return null;
+  const all = await records();
+  return all.find((row) => row.evidenceCode === code) || null;
+}
 const draftKey = "field-notebook-draft";
 let draft = { id: crypto.randomUUID(), point: null };
 try {
@@ -38,6 +44,7 @@ try {
 }
 $("site").value = draft.site || "";
 $("note").value = draft.note || "";
+$("evidence").value = draft.evidenceCode || "";
 function coordinates(point) {
   return point
     ? `${point.lat.toFixed(5)}, ${point.lon.toFixed(5)}（±${Math.round(point.accuracy)} 米）`
@@ -47,6 +54,7 @@ $("location").textContent = coordinates(draft.point);
 function saveDraft() {
   draft.site = $("site").value;
   draft.note = $("note").value;
+  draft.evidenceCode = $("evidence").value.trim();
   try {
     localStorage.setItem(draftKey, JSON.stringify(draft));
   } catch {
@@ -84,7 +92,7 @@ async function refresh() {
         meta = document.createElement("small");
       title.textContent = row.site;
       text.textContent = row.note;
-      meta.textContent = `${new Date(row.created).toLocaleString()} · ${coordinates(row.point)}`;
+      meta.textContent = `${new Date(row.created).toLocaleString()} · ${coordinates(row.point)} · 凭据 ${row.evidenceCode}`;
       el.append(title, text, meta);
     },
     "本机尚无观察记录。",
@@ -94,7 +102,23 @@ action($("form"), "submit", async () => {
   saveDraft();
   if (!draft.site.trim() || !draft.note.trim())
     throw new Error("请填写点位和笔记");
-  await store({ ...draft, created: new Date().toISOString() });
+  const evidenceCode = draft.evidenceCode || `LOCAL-${draft.id}`;
+  // 现场扫码响应中断后的重试：凭据号已存在就取回原班证据，不重复落一条。
+  const existing = await findByEvidence(evidenceCode);
+  if (existing) {
+    notify("该凭据已保存，取回原班到场证据，未重复登记");
+    draft = { id: crypto.randomUUID(), point: null };
+    $("form").reset();
+    $("location").textContent = coordinates(null);
+    saveDraft();
+    await refresh();
+    return;
+  }
+  await store({
+    ...draft,
+    evidenceCode,
+    created: new Date().toISOString(),
+  });
   draft = { id: crypto.randomUUID(), point: null };
   $("form").reset();
   $("location").textContent = coordinates(null);
